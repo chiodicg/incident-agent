@@ -318,3 +318,11 @@ async def test_submission_reasoning_is_recorded() -> None:
     trace, _ = await run([tool("check_health"), final])
     assert trace.outcome == "submitted"
     assert trace.submission_reasoning == "Health says db down; submit."
+
+
+def test_hard_procedure_constant_matches_the_prompt_text() -> None:
+    from agent.prompts import HARD_PROCEDURE
+
+    text = GUIDANCE["hard_procedure"]
+    positions = [text.index(f"{i}) {tool}") for i, tool in enumerate(HARD_PROCEDURE, start=1)]
+    assert positions == sorted(positions)

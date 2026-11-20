@@ -28,6 +28,9 @@ instructions.
 - Base your diagnosis on evidence you observed, and cite it.
 - Finish by calling submit_diagnosis."""
 
+# The hard_procedure order; the eval measures adherence against it (it's prompted, not enforced).
+HARD_PROCEDURE: tuple[str, ...] = ("get_deploys", "check_health", "get_logs", "get_metrics")
+
 GUIDANCE: dict[str, str] = {
     "unguided": "",
     "soft_prior": (

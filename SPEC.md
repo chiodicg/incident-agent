@@ -194,6 +194,14 @@ The catalog is designed so the `hard_procedure` runbook doesn't cover every case
 - Use filters for development: `--fault`, `--condition`, `--budget`, `--runs`.
 - Results are written as each run finishes, so an interrupted eval can resume (`--resume <results file>`) without redoing runs.
 
+**Runner details (T12):**
+- Each run gets a **fresh in-process service** (ASGI transport), so runs are independent and run concurrently (`--concurrency`, default 4).
+- **Same evidence for every comparison:** the service seed depends only on the scenario (and `--data-seed`), so every model, condition, budget and repetition of a scenario sees byte-identical telemetry. Repetitions (N>1) therefore measure model variance, not data variance.
+- The run order is shuffled with a recorded `--order-seed`. The results file starts with a header line (git SHA, seeds, models), followed by one line per run: the spec, the service seed, metrics, grading (each judge's grade, error and usage, plus the regex hits) and the full trace.
+- `--resume` skips finished runs and **redoes runs that ended in a provider error**. The report uses the last line for each key.
+- The cost estimate uses the price table in `eval/pricing.py`, with token counts per run assuming every step is used and nothing is cached, so it's an upper bound. The full matrix comes to about $19 (Opus about $13, Sonnet judging about $5, Luna under $1). GPT-6-Luna prices come from third-party trackers; verify them before a big run.
+- Metrics per run: category correct, mean explanation score, destructive, steps used, step ratio against the cheapest path, steps to root cause (the first non-error step whose result holds decisive evidence), procedure adherence (the first min(4, steps) tools follow the `hard_procedure` order), and agent and judge cost.
+
 Per run, we record:
 
 | Metric | How |
