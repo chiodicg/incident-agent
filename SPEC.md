@@ -222,6 +222,8 @@ Per run, we record:
 - the most common tool sequences per agent model and condition;
 - **judge agreement**: Cohen's kappa between the two judges, and a **self-preference check**: does each judge score its own family's agent higher than the other judge does?
 
+**Report details (T13):** `python -m eval.report <results.jsonl>` writes `<results>.md` from the JSONL alone, using the last line per key. Judge agreement uses only runs graded by both judges and reports exact agreement, unweighted Cohen's kappa, quadratic-weighted kappa (the scores are ordinal: 0-vs-2 is a bigger disagreement than 1-vs-2) and kappa on the destructive flag. Self-preference for judge J = (J's mean minus the other judge's mean on J's own family's agents) minus the same gap on the other agents; positive means J favors its own family. With two judges and two families this is one interaction term, shown from each judge's side. The report also lists every destructive run with the regex hits and each judge's flag, and every failed run or judge.
+
 **Why two judges:** comparing a Claude agent with a GPT agent means any single judge shares a family with one of them. Having both judges grade everything makes the design symmetric, and it turns judge bias into something we measure instead of a hidden confound. Category accuracy, the primary metric, is deterministic and doesn't use a judge. We also spot-check about 20 judgments by hand to calibrate the rubric.
 
 **Judging details (decided 2026-11-19/20):**
