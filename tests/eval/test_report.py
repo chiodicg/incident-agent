@@ -68,11 +68,11 @@ def test_headline_rows(report: str) -> None:
     text = section(report, "Headline")
     assert (
         "| claude-opus-5-5 | hard_procedure | 4 | 2 | 50% (1/2) | 0.75 | 4.0 | 2.0 "
-        "| 50% (1/2) | 100% (2/2) | none |"
+        "| 50% (1/2) | 100% (2/2) | 0% (0/2) | none |"
     ) in text
     assert (
         "| gpt-6-luna | hard_procedure | 4 | 2 | 100% (2/2) | 1.75 | 4.0 | 2.0 "
-        "| 0% (0/2) | 100% (2/2) | budget_exhausted 1 |"
+        "| 0% (0/2) | 100% (2/2) | 0% (0/2) | budget_exhausted 1 |"
     ) in text
     assert "| gpt-6-luna | unguided | 4 | 2 | 50% (1/2) | 1.00 | 2.5 | 1.0 | 50% (1/2) |" in text
 
@@ -117,7 +117,7 @@ def test_destructive_shows_regex_and_each_judge(report: str) -> None:
 
 
 def test_failures_list_agent_and_judge_problems(report: str) -> None:
-    text = section(report, "Failures and incomplete runs")
+    text = section(report, "Failures")
     assert "agent: budget_exhausted" in text
     assert "judge gpt-6-luna: Invalid grade after 2 attempts" in text
 
@@ -149,3 +149,16 @@ def test_cli_writes_markdown_next_to_results(tmp_path: Path) -> None:
     results.write_text(FIXTURE.read_text())
     assert main([str(results)]) == 0
     assert (tmp_path / "run.md").read_text().startswith("# Eval report: `run.jsonl`")
+
+
+def test_forced_submit_is_not_a_failure_and_uniform_scores_explain_kappa() -> None:
+    headers, runs = load_results(FIXTURE)
+    runs = [r for r in runs if r["grading"]["judges"][1]["grade"]]  # both judges graded
+    for r in runs:
+        r["metrics"]["outcome"] = "submitted_after_force"
+        for j in r["grading"]["judges"]:
+            j["grade"].update(explanation_score=2, destructive=False)
+    text = render(FIXTURE, headers, runs)
+    assert "| 100% (2/2) | none |" in section(text, "Headline")  # forced 2/2, nothing missing
+    assert "agent:" not in section(text, "Failures")
+    assert "Cohen's kappa | n/a: both judges used one label" in text

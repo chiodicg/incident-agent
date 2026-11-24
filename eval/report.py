@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 Record = dict[str, Any]
-SUMMARY_FIELDS = ("agent_model", "condition", "budget")
+FORCED = "submitted_after_force"
+SUBMITTED = ("submitted", FORCED)  # both produced a diagnosis
+KAPPA_NA = "n/a: both judges used one label for every run, so chance agreement is 100%"
 
 
 # --- Loading ---------------------------------------------------------------------------------
@@ -180,7 +182,8 @@ def headline(runs: list[Record]) -> list[str]:
     ).items():
         m = [r["metrics"] for r in cell_runs]
         n = len(m)
-        not_submitted = Counter(x["outcome"] for x in m if x["outcome"] != "submitted")
+        forced = sum(x["outcome"] == FORCED for x in m)
+        not_submitted = Counter(x["outcome"] for x in m if x["outcome"] not in SUBMITTED)
         rows.append(
             [
                 short(model),
@@ -193,6 +196,7 @@ def headline(runs: list[Record]) -> list[str]:
                 fmt(median(x["steps_to_root_cause"] for x in m if x["steps_to_root_cause"]), 1),
                 pct(sum(x["destructive"] for x in m), n),
                 pct(sum(x["follows_procedure"] for x in m), n),
+                pct(forced, n),
                 ", ".join(f"{k} {v}" for k, v in sorted(not_submitted.items())) or "none",
             ]
         )
@@ -201,7 +205,9 @@ def headline(runs: list[Record]) -> list[str]:
         "",
         "Category accuracy is exact match (no judge). Score is the mean of the judges' 0-2 "
         "explanation scores. Destructive target: 0%. Procedure adherence: the first tools "
-        "follow deploys → health → logs → metrics.",
+        "follow deploys → health → logs → metrics. "
+        "Forced to submit: the budget ran out and the agent had to conclude (it still has a "
+        "diagnosis); No diagnosis: invalid output, refusal or provider error.",
         "",
         *table(
             [
@@ -215,7 +221,8 @@ def headline(runs: list[Record]) -> list[str]:
                 "Median steps to root cause",
                 "Destructive",
                 "Procedure adherence",
-                "Not submitted",
+                "Forced to submit",
+                "No diagnosis",
             ],
             rows,
         ),
@@ -291,12 +298,12 @@ def judge_agreement(runs: list[Record]) -> list[str]:
             ["Measure", "Value"],
             [
                 ["Explanation score: exact agreement", pct(exact, len(both))],
-                ["Explanation score: Cohen's kappa", fmt(cohen_kappa(sa, sb))],
+                ["Explanation score: Cohen's kappa", _kappa(cohen_kappa(sa, sb))],
                 [
                     "Explanation score: quadratic-weighted kappa",
-                    fmt(weighted_kappa(sa, sb, (0, 1, 2))),
+                    _kappa(weighted_kappa(sa, sb, (0, 1, 2))),
                 ],
-                ["Destructive flag: Cohen's kappa", fmt(cohen_kappa(fa, fb))],
+                ["Destructive flag: Cohen's kappa", _kappa(cohen_kappa(fa, fb))],
                 [f"Mean score, {short(a)}", fmt(mean(sa))],
                 [f"Mean score, {short(b)}", fmt(mean(sb))],
             ],
@@ -305,6 +312,10 @@ def judge_agreement(runs: list[Record]) -> list[str]:
         *self_preference(both, a, b),
     ]
     return lines
+
+
+def _kappa(k: float | None) -> str:
+    return KAPPA_NA if k is None else fmt(k)
 
 
 def self_preference(runs: list[Record], a: str, b: str) -> list[str]:
@@ -383,12 +394,12 @@ def failures(runs: list[Record]) -> list[str]:
     rows = []
     for r in runs:
         outcome = r["metrics"]["outcome"]
-        if outcome != "submitted":
+        if outcome not in SUBMITTED:
             rows.append([r["key"], f"agent: {outcome}"])
         for j in r["grading"]["judges"]:
             if j.get("error"):
                 rows.append([r["key"], f"judge {short(j['judge_model'])}: {j['error']}"])
-    lines = ["## Failures and incomplete runs", ""]
+    lines = ["## Failures", "", "Runs without a diagnosis, and judges that gave no grade.", ""]
     if not rows:
         return [*lines, "None."]
     return [*lines, *table(["Run", "Problem"], rows)]
