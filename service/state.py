@@ -86,6 +86,7 @@ class ServiceState:
     payments: PaymentUpstream
     host: Host
     active_faults: set[str] = field(default_factory=set)
+    app_bugs: set[str] = field(default_factory=set)  # code paths broken by a bad deploy
 
 
 def build_state(settings: Settings) -> ServiceState:
@@ -100,7 +101,7 @@ def build_state(settings: Settings) -> ServiceState:
         logs=logs,
         metrics=metrics,
         deploys=DeployHistory(baseline_deploys(clock.now())),
-        db=Database(rng, metrics, settings.db_path),
+        db=Database(rng, metrics, logs, settings.db_path),
         cache=Cache(metrics),
         payments=PaymentUpstream(rng, metrics),
         host=Host(rng, metrics),

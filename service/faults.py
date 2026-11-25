@@ -23,10 +23,31 @@ def _db_down(state: ServiceState) -> None:
     state.db.down = True
 
 
+def _db_pool_size_1(state: ServiceState) -> None:
+    state.db.pool_size = 1
+
+
+ORDER_LOOKUP_BUG = "order_lookup_keyerror"
+
+
+def _order_lookup_bug(state: ServiceState) -> None:
+    state.app_bugs.add(ORDER_LOOKUP_BUG)
+
+
 FAULTS: dict[str, Fault] = {
     f.name: f
     for f in [
         Fault("db_down", "Orders database refuses connections.", _db_down),
+        Fault(
+            "db_pool_size_1",
+            "DB connection pool shrunk to 1 (a bad config deploy): requests queue for it.",
+            _db_pool_size_1,
+        ),
+        Fault(
+            "order_lookup_bug",
+            "Order details code reads a missing 'discount_code' key: GET /orders/{id} 500s.",
+            _order_lookup_bug,
+        ),
     ]
 }
 

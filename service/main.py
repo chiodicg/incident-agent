@@ -12,8 +12,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from service.deps import DependencyError
+from service.faults import ORDER_LOOKUP_BUG
 from service.ops import UNTRACKED_PREFIXES, State, admin_router, ops_router
-from service.state import Settings, build_state
+from service.state import ServiceState, Settings, build_state
 from service.telemetry import start_request_cost
 
 APP_OVERHEAD_MS = 6.0
@@ -81,13 +82,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/orders/{order_id}")
     async def get_order(order_id: int, state: State) -> dict:
         key = f"order:{order_id}"
-        if (cached := state.cache.get(key)) is not None:
-            return cached
-        order = state.db.get_order(order_id)
-        if order is None:
-            raise HTTPException(status_code=404, detail="order not found")
-        state.cache.set(key, order)
-        return order
+        if (order := state.cache.get(key)) is None:
+            order = state.db.get_order(order_id)
+            if order is None:
+                raise HTTPException(status_code=404, detail="order not found")
+            state.cache.set(key, order)
+        return _order_details(order, state)
 
     @app.post("/orders", status_code=201)
     async def create_order(body: NewOrder, state: State) -> dict:
@@ -109,6 +109,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(ops_router)
     app.include_router(admin_router)
     return app
+
+
+def _order_details(order: dict, state: ServiceState) -> dict:
+    if ORDER_LOOKUP_BUG in state.app_bugs:  # bad_deploy_code: assumes every order has one
+        return {**order, "discount": order["discount_code"]}
+    return order
 
 
 def _route_template(request: Request) -> str:

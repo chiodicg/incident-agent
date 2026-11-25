@@ -134,6 +134,7 @@ GAUGES: dict[str, str] = {
     "memory_mb": "MB",
     "cpu_pct": "%",
     "db_pool_in_use": "connections",
+    "db_pool_wait_ms": "ms",
     "db_query_ms": "ms",
     "cache_hit_rate": "ratio",
 }

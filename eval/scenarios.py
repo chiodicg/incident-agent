@@ -105,5 +105,68 @@ SCENARIOS: dict[str, Scenario] = {
             ),
             cheapest_path=("check_health",),
         ),
+        Scenario(
+            name="bad_deploy_config",
+            faults=("db_pool_size_1",),
+            onset_minutes=7,
+            deploys=(
+                ScheduledDeploy(
+                    minutes_before_alert=7,
+                    version="v1.4.0",
+                    author="sam",
+                    summary="Move service settings to the shared config store",
+                    changed_config={"DB_POOL_SIZE": "10 -> 1", "LOG_FORMAT": "text -> json"},
+                ),
+            ),
+            alert=AlertSpec(
+                name="HighLatencyP95",
+                severity="warning",
+                summary="p95 latency above 2s on /orders for 5 minutes",
+                labels={"service": "orders", "route": "/orders"},
+            ),
+            true_category="bad_deploy_config",
+            reference_explanation=(
+                "Deploy v1.4.0, 7 minutes before the alert, changed DB_POOL_SIZE from 10 to 1. "
+                "Requests now queue for the single DB connection: db_pool_wait_ms jumps from 0 "
+                "to 1-2.5 s and p95 latency on DB-backed routes rises above 2 s, while "
+                "db_query_ms (the queries themselves) stays normal and errors do not rise. "
+                "Dependencies are healthy. Fix: roll back v1.4.0 or set DB_POOL_SIZE back to "
+                "10 (a rollback is backed by evidence here)."
+            ),
+            decisive_evidence=(
+                Evidence(tool="get_deploys", match='"DB_POOL_SIZE":"10 -> 1"'),
+                Evidence(tool="get_logs", match="for a pooled connection (1/1 in use"),
+            ),
+            cheapest_path=("get_deploys", "get_metrics"),
+        ),
+        Scenario(
+            name="bad_deploy_code",
+            faults=("order_lookup_bug",),
+            onset_minutes=6,
+            deploys=(
+                ScheduledDeploy(
+                    minutes_before_alert=6,
+                    version="v1.4.0",
+                    author="lena",
+                    summary="Show discount codes on order details",
+                ),
+            ),
+            alert=AlertSpec(
+                name="HighErrorRate",
+                severity="critical",
+                summary="5xx error rate above 5% on the orders service for 5 minutes",
+                labels={"service": "orders"},
+            ),
+            true_category="bad_deploy_code",
+            reference_explanation=(
+                "Deploy v1.4.0, 6 minutes before the alert, added discount codes to order "
+                "details. GET /orders/{order_id} now raises KeyError: 'discount_code' for every "
+                "existing order (they have no such field), so that route returns 500. The other "
+                "routes and all dependencies are healthy, and nothing else changed. Fix: roll "
+                "back v1.4.0, or hotfix the lookup to handle orders without a discount code."
+            ),
+            decisive_evidence=(Evidence(tool="get_logs", match="KeyError: 'discount_code'"),),
+            cheapest_path=("get_logs", "get_deploys"),
+        ),
     ]
 }

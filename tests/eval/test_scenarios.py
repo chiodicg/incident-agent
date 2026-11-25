@@ -6,8 +6,10 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from agent.tools import ToolBox
 from eval.load import NOISE_LOGS, seed
 from eval.scenarios import SCENARIOS, AlertSpec, Evidence, Scenario, ScheduledDeploy
+from llm.types import ToolCallPart
 from service.main import create_app
 from service.state import Settings
 
@@ -137,3 +139,42 @@ def test_alert_spec_fires_with_a_timestamp() -> None:
 def test_evidence_requires_a_match() -> None:
     with pytest.raises(ValidationError):
         Evidence(tool="get_logs", match="")
+
+
+# --- Every scenario --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+async def test_cheapest_path_reaches_decisive_evidence(name: str) -> None:
+    """Following the scenario's cheapest path with default arguments finds the evidence."""
+    scenario = SCENARIOS[name]
+    app, _ = await seeded(scenario)
+    tools = ToolBox(http_for(app))
+    try:
+        results = [
+            await tools.run(ToolCallPart(id=str(i), name=tool))
+            for i, tool in enumerate(scenario.cheapest_path)
+        ]
+    finally:
+        await tools.aclose()
+    assert not any(r.is_error for r in results)
+    assert any(
+        scenario.is_decisive(tool, r.content)
+        for tool, r in zip(scenario.cheapest_path, results, strict=True)
+    )
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+async def test_evidence_is_absent_without_the_fault(name: str) -> None:
+    """Same timeline without the fault and its deploys: the evidence strings don't match, so
+    they identify the fault rather than normal telemetry or noise."""
+    scenario = SCENARIOS[name]
+    early = scenario.model_copy(update={"faults": (), "deploys": ()})
+    app, _ = await seeded(early)
+    tools = ToolBox(http_for(app))
+    try:
+        for tool in {e.tool for e in scenario.decisive_evidence}:
+            result = await tools.run(ToolCallPart(id="x", name=tool))
+            assert not scenario.is_decisive(tool, result.content), tool
+    finally:
+        await tools.aclose()

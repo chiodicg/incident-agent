@@ -29,6 +29,7 @@ MetricName = Literal[
     "memory_mb",
     "cpu_pct",
     "db_pool_in_use",
+    "db_pool_wait_ms",
     "db_query_ms",
     "cache_hit_rate",
 ]

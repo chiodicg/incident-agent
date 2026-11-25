@@ -11,7 +11,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from service.telemetry import MetricStore, add_latency
+from service.telemetry import LogStore, MetricStore, add_latency
 
 HealthStatus = Literal["ok", "degraded", "down"]
 
@@ -32,9 +32,12 @@ class ComponentHealth:
 
 
 class Database:
-    def __init__(self, rng: random.Random, metrics: MetricStore, path: str = ":memory:") -> None:
+    def __init__(
+        self, rng: random.Random, metrics: MetricStore, logs: LogStore, path: str = ":memory:"
+    ) -> None:
         self._rng = rng
         self._metrics = metrics
+        self._logs = logs
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(
@@ -54,7 +57,29 @@ class Database:
         latency = self.base_latency_ms + self.extra_latency_ms + self._rng.uniform(0, 3)
         add_latency(latency)
         self._metrics.observe("db_query_ms", latency)
-        self._metrics.observe("db_pool_in_use", self._rng.randint(1, 3))
+        self._checkout_connection()
+
+    def _checkout_connection(self) -> None:
+        """Simulated pool contention: requests beyond the pool size wait for a connection.
+
+        Concurrent demand is 1-3 connections. With the default pool of 10 nobody waits; with
+        a pool of 1 (bad_deploy_config) up to two requests queue, each wait costing about as
+        long as the requests ahead of it hold their connection.
+        """
+        demand = self._rng.randint(1, 3)
+        in_use = min(demand, self.pool_size)
+        queued = demand - in_use
+        wait = queued * self._rng.uniform(900, 1300) if queued else 0.0
+        self._metrics.observe("db_pool_in_use", in_use)
+        self._metrics.observe("db_pool_wait_ms", wait)
+        if queued:
+            add_latency(wait)
+            self._logs.emit(
+                "WARNING",
+                f"db: waited {wait:.0f}ms for a pooled connection "
+                f"({in_use}/{self.pool_size} in use, {queued} queued)",
+                component="db",
+            )
 
     def list_orders(self, limit: int = 20) -> list[dict[str, Any]]:
         self._call()
