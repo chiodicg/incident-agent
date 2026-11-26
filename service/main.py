@@ -53,6 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response = JSONResponse(status_code=500, content={"detail": "internal error"})
 
         route = _route_template(request)
+        state.host.on_request()
         latency = APP_OVERHEAD_MS + state.rng.uniform(0, 4) + cost.latency_ms
         state.metrics.observe_request(route, request.method, response.status_code, latency)
         state.host.sample()

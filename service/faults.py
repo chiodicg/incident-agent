@@ -28,10 +28,28 @@ def _db_pool_size_1(state: ServiceState) -> None:
 
 
 ORDER_LOOKUP_BUG = "order_lookup_keyerror"
+LEAK_MB_PER_REQUEST = 2.4  # ~250 requests in the backfill: 310 MB -> ~900 MB of 1024
+CACHE_DOWN_DB_EXTRA_MS = 1000.0  # every lookup now hits the DB, which slows under the load
+HOT_JOB = "recompute_order_stats"
 
 
 def _order_lookup_bug(state: ServiceState) -> None:
     state.app_bugs.add(ORDER_LOOKUP_BUG)
+
+
+def _memory_leak(state: ServiceState) -> None:
+    state.host.leak_mb_per_request = LEAK_MB_PER_REQUEST
+
+
+def _cache_down(state: ServiceState) -> None:
+    state.cache.down = True
+    state.db.extra_latency_ms = CACHE_DOWN_DB_EXTRA_MS
+
+
+def _cpu_hot_loop(state: ServiceState) -> None:
+    state.host.cpu_pct = 96.0
+    state.host.hot_job = HOT_JOB
+    state.logs.emit("INFO", f"scheduler: started job {HOT_JOB} (every 1m)", component="app")
 
 
 FAULTS: dict[str, Fault] = {
@@ -47,6 +65,21 @@ FAULTS: dict[str, Fault] = {
             "order_lookup_bug",
             "Order details code reads a missing 'discount_code' key: GET /orders/{id} 500s.",
             _order_lookup_bug,
+        ),
+        Fault(
+            "memory_leak",
+            "Each request leaks ~2.4 MB that GC can't reclaim; GC pauses near the limit.",
+            _memory_leak,
+        ),
+        Fault(
+            "cache_down",
+            "Cache refuses connections; lookups fall back to the DB, which slows (DB overload).",
+            _cache_down,
+        ),
+        Fault(
+            "cpu_hot_loop",
+            "A runaway background job pins CPU at ~96% and blocks the event loop; no errors.",
+            _cpu_hot_loop,
         ),
     ]
 }

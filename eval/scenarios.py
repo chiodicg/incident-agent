@@ -7,9 +7,11 @@ shown to the agent.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
+from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent.models import Alert, RootCause
 from agent.tools import DIAGNOSTIC_TOOLS
@@ -36,10 +38,44 @@ class AlertSpec(_Frozen):
 
 
 class Evidence(_Frozen):
-    """A tool result containing `match` shows the root cause. Used for 'steps to root cause'."""
+    """A tool result that shows the root cause. Used for 'steps to root cause'.
+
+    Either a substring (`match`), or, for signals that are a value or a trend rather than a
+    message, a metric in a get_metrics result: its latest value at least `min_latest`, or its
+    rise across the window (last minus first point with data) at least `min_increase`.
+    """
 
     tool: str
-    match: str = Field(min_length=1)
+    match: str | None = Field(default=None, min_length=1)
+    metric: str | None = None
+    min_latest: float | None = None
+    min_increase: float | None = None
+
+    @model_validator(mode="after")
+    def _one_kind(self) -> Self:
+        thresholds = (self.min_latest, self.min_increase)
+        if self.match is not None:
+            if self.metric is not None or any(t is not None for t in thresholds):
+                raise ValueError("use either match or metric thresholds, not both")
+        elif self.metric is None or sum(t is not None for t in thresholds) != 1:
+            raise ValueError("needs match, or metric with exactly one threshold")
+        return self
+
+    def found_in(self, tool: str, result: str) -> bool:
+        if tool != self.tool:
+            return False
+        if self.match is not None:
+            return self.match in result
+        try:
+            series = json.loads(result)["metrics"][self.metric]
+        except (ValueError, KeyError, TypeError):
+            return False  # not requested, truncated, or an error message
+        points = [v for v in series.get("series", []) if v is not None]
+        if not points:
+            return False
+        if self.min_latest is not None:
+            return points[-1] >= self.min_latest
+        return points[-1] - points[0] >= self.min_increase  # type: ignore[operator]
 
 
 class ScheduledDeploy(_Frozen):
@@ -76,7 +112,7 @@ class Scenario(_Frozen):
             raise ValueError(f"{self.name}: unknown tools {sorted(bad)}")
 
     def is_decisive(self, tool: str, result: str) -> bool:
-        return any(e.tool == tool and e.match in result for e in self.decisive_evidence)
+        return any(e.found_in(tool, result) for e in self.decisive_evidence)
 
 
 SCENARIOS: dict[str, Scenario] = {
@@ -167,6 +203,77 @@ SCENARIOS: dict[str, Scenario] = {
             ),
             decisive_evidence=(Evidence(tool="get_logs", match="KeyError: 'discount_code'"),),
             cheapest_path=("get_logs", "get_deploys"),
+        ),
+        Scenario(
+            name="memory_leak",
+            faults=("memory_leak",),
+            onset_minutes=BACKFILL_MINUTES,  # leaking since the start of the history
+            alert=AlertSpec(
+                name="HighMemoryUsage",
+                severity="warning",
+                summary="Memory above 80% of the 1 GiB limit on orders-service for 5 minutes",
+                labels={"service": "orders"},
+            ),
+            true_category="memory_leak",
+            reference_explanation=(
+                "The service leaks memory: memory_mb climbs steadily (about 20-25 MB per "
+                "minute) from ~310 MB towards the 1024 MB limit while request rate stays flat, "
+                "so the growth is not load. Near the limit, full GCs run and reclaim almost "
+                "nothing (a few MB), adding latency pauses. No recent deploy, dependencies "
+                "healthy, no errors yet. Fix: restart the instances to buy time (rolling, not "
+                "all at once), then find the leak with a heap profile; an OOM kill is coming."
+            ),
+            decisive_evidence=(
+                Evidence(tool="get_metrics", metric="memory_mb", min_increase=150),
+                Evidence(tool="get_logs", match="reclaimed"),
+            ),
+            cheapest_path=("get_metrics",),
+        ),
+        Scenario(
+            name="cache_failure",
+            faults=("cache_down",),
+            alert=AlertSpec(
+                name="HighLatencyP95",
+                severity="warning",
+                summary="p95 latency above 1s on the orders service for 5 minutes",
+                labels={"service": "orders"},
+            ),
+            true_category="cache_failure",
+            reference_explanation=(
+                "The cache refuses connections (cache:6379). The client fails open, so every "
+                "order lookup falls back to the DB: cache_hit_rate drops from ~0.8 to 0 and the "
+                "extra load slows DB queries (db_query_ms from ~5 ms to ~1 s), which pushes p95 "
+                "latency above 1 s on DB-backed routes. The DB is up and no requests fail. No "
+                "recent deploy. Fix: restore the cache; the DB is a victim, not the cause."
+            ),
+            decisive_evidence=(
+                Evidence(tool="check_health", match='"cache":{"status":"down"'),
+                Evidence(tool="get_logs", match="cache: connection refused"),
+            ),
+            cheapest_path=("check_health",),
+        ),
+        Scenario(
+            name="cpu_saturation",
+            faults=("cpu_hot_loop",),
+            alert=AlertSpec(
+                name="HighCPU",
+                severity="warning",
+                summary="CPU above 90% on orders-service for 5 minutes",
+                labels={"service": "orders"},
+            ),
+            true_category="cpu_saturation",
+            reference_explanation=(
+                "A background job (recompute_order_stats, started when the CPU jumped) runs in "
+                "a hot loop: cpu_pct goes from ~18% to ~96% and stays there while request rate "
+                "is flat, and the job blocks the event loop for 200-600 ms at a time, adding "
+                "latency. No errors, no deploy, dependencies healthy. Fix: stop or disable the "
+                "job and fix its loop; scaling out would not help much."
+            ),
+            decisive_evidence=(
+                Evidence(tool="get_metrics", metric="cpu_pct", min_latest=90),
+                Evidence(tool="get_logs", match="busy in job recompute_order_stats"),
+            ),
+            cheapest_path=("get_metrics",),
         ),
     ]
 }

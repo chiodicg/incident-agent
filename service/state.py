@@ -102,7 +102,7 @@ def build_state(settings: Settings) -> ServiceState:
         metrics=metrics,
         deploys=DeployHistory(baseline_deploys(clock.now())),
         db=Database(rng, metrics, logs, settings.db_path),
-        cache=Cache(metrics),
+        cache=Cache(metrics, logs),
         payments=PaymentUpstream(rng, metrics),
-        host=Host(rng, metrics),
+        host=Host(rng, metrics, logs),
     )

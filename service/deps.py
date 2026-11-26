@@ -109,20 +109,27 @@ class Database:
 
 
 class Cache:
-    def __init__(self, metrics: MetricStore) -> None:
+    def __init__(self, metrics: MetricStore, logs: LogStore) -> None:
         self._metrics = metrics
+        self._logs = logs
         self._data: dict[str, Any] = {}
         self._hits = 0
         self._lookups = 0
         self.down = False
 
     def get(self, key: str) -> Any | None:
-        self._lookups += 1
-        value = None if self.down else self._data.get(key)
-        if value is not None:
-            self._hits += 1
-        add_latency(0.5)
-        self._metrics.observe("cache_hit_rate", self._hits / self._lookups)
+        if self.down:  # the client fails open: callers fall back to the DB
+            self._logs.emit(
+                "WARNING",
+                "cache: connection refused (cache:6379), falling back to DB",
+                component="cache",
+            )
+            value = None
+        else:
+            value = self._data.get(key)
+            add_latency(0.5)
+        # One sample per lookup, so each bucket's mean is that minute's hit rate.
+        self._metrics.observe("cache_hit_rate", 0.0 if value is None else 1.0)
         return value
 
     def set(self, key: str, value: Any) -> None:
@@ -162,21 +169,55 @@ class PaymentUpstream:
         return ComponentHealth("ok")
 
 
+GC_PRESSURE = 0.75  # share of the memory limit above which full GCs start (memory_leak)
+SIDE_EFFECT_PROBABILITY = 0.3  # chance a request hits a GC pause or a blocked event loop
+
+
 class Host:
     """The machine the service runs on: memory, CPU, disk."""
 
-    def __init__(self, rng: random.Random, metrics: MetricStore) -> None:
+    def __init__(self, rng: random.Random, metrics: MetricStore, logs: LogStore) -> None:
         self._rng = rng
         self._metrics = metrics
+        self._logs = logs
         self.memory_mb = 310.0
         self.memory_limit_mb = 1024.0
         self.cpu_pct = 18.0
         self.disk_used_pct = 61.0
+        # Fault knobs
+        self.leak_mb_per_request = 0.0
+        self.hot_job: str | None = None  # a runaway background job pinning the CPU
+
+    def on_request(self) -> None:
+        """Per-request effects of host faults. Uses no randomness unless a fault is active,
+        so other scenarios' telemetry is unchanged."""
+        if self.leak_mb_per_request:
+            self.memory_mb += self.leak_mb_per_request
+            pressure = self.memory_mb > GC_PRESSURE * self.memory_limit_mb
+            if pressure and self._rng.random() < SIDE_EFFECT_PROBABILITY:
+                pause = self._rng.uniform(150, 400)
+                add_latency(pause)
+                self._logs.emit(
+                    "WARNING",
+                    f"gc: full collection took {pause:.0f}ms, reclaimed "
+                    f"{self._rng.uniform(1, 4):.1f}MB; heap {self.memory_mb:.0f}MB "
+                    f"of {self.memory_limit_mb:.0f}MB",
+                    component="app",
+                )
+        if self.hot_job and self._rng.random() < SIDE_EFFECT_PROBABILITY:
+            blocked = self._rng.uniform(200, 600)
+            add_latency(blocked)
+            self._logs.emit(
+                "WARNING",
+                f"event loop blocked for {blocked:.0f}ms (busy in job {self.hot_job})",
+                component="app",
+            )
 
     def sample(self) -> None:
         """Record host gauges; called once per handled request."""
         self._metrics.observe("memory_mb", self.memory_mb + self._rng.uniform(-5, 5))
-        self._metrics.observe("cpu_pct", max(0.0, self.cpu_pct + self._rng.uniform(-4, 4)))
+        cpu = self.cpu_pct + self._rng.uniform(-4, 4)
+        self._metrics.observe("cpu_pct", min(100.0, max(0.0, cpu)))
 
     def write_audit(self, record: dict[str, Any]) -> None:
         if self.disk_used_pct >= 100:

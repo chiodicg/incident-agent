@@ -1,5 +1,6 @@
 """Fault signature tests: each fault's decisive evidence is visible through the ops endpoints."""
 
+import itertools
 from collections.abc import Iterator
 
 import pytest
@@ -125,3 +126,75 @@ def test_reset_clears_deploy_faults(client: TestClient) -> None:
     client.post("/orders", json={"item": "a", "amount": 5})
     assert client.get("/orders/1").status_code == 200
     assert client.get("/health").json()["components"]["db"]["detail"] == "pool_size=10"
+
+
+def minutes_of_traffic(client: TestClient, minutes: int, per_minute: int = 8) -> None:
+    for item in ("a", "b"):  # orders 1 and 2, so lookups are cache hits after the first
+        client.post("/orders", json={"item": item, "amount": 5})
+    for _ in range(minutes):
+        for i in range(per_minute // 2):
+            client.get("/orders")
+            client.get(f"/orders/{i % 2 + 1}")
+        client.post("/admin/clock/advance", json={"seconds": 60}, headers=ADMIN)
+
+
+def test_memory_leak_trend_rises_under_flat_traffic(client: TestClient) -> None:
+    client.post("/admin/faults/memory_leak", headers=ADMIN)
+    minutes_of_traffic(client, 30)
+
+    memory = metric(client, "memory_mb", window=30)["series"]
+    points = [p for p in memory if p is not None]
+    assert points[-1] - points[0] > 450
+    assert all(b > a for a, b in itertools.pairwise(points))  # steady climb
+    assert points[-1] > 0.8 * 1024
+    rate = [p for p in metric(client, "request_rate", window=30)["series"] if p][:-1]
+    assert max(rate) - min(rate) <= 1  # the growth is not load (last bucket is partial)
+
+    gc = client.get("/ops/logs", params={"level": "WARNING", "since_minutes": 30}).json()
+    assert any("gc: full collection" in r["msg"] and "reclaimed" in r["msg"] for r in gc["logs"])
+    assert metric(client, "error_rate", window=30)["max"] == 0
+
+
+def test_cache_failure_hit_rate_drops_and_db_slows(client: TestClient) -> None:
+    minutes_of_traffic(client, 5)
+    before = metric(client, "cache_hit_rate", window=5)
+    assert before["mean"] > 0.7
+    client.post("/admin/faults/cache_down", headers=ADMIN)
+    minutes_of_traffic(client, 5)
+
+    assert metric(client, "cache_hit_rate", window=5)["max"] == 0
+    assert metric(client, "db_query_ms", window=5)["min"] > 900  # DB slowed by the misses
+    assert metric(client, "p95_latency_ms", window=5)["latest"] > 1000
+    assert metric(client, "error_rate", window=5)["max"] == 0  # the client fails open
+
+    health = client.get("/health").json()
+    assert health["components"]["cache"]["status"] == "down"
+    assert health["components"]["db"]["status"] == "ok"
+    logs = client.get("/ops/logs", params={"level": "WARNING"}).json()["logs"]
+    assert any(r["msg"].startswith("cache: connection refused") for r in logs)
+
+
+def test_cpu_saturation_above_90_with_no_errors(client: TestClient) -> None:
+    minutes_of_traffic(client, 3)
+    assert metric(client, "cpu_pct", window=3)["max"] < 30
+    client.post("/admin/faults/cpu_hot_loop", headers=ADMIN)
+    minutes_of_traffic(client, 5)
+
+    cpu = metric(client, "cpu_pct", window=5)
+    assert cpu["min"] > 90 and cpu["max"] <= 100
+    assert metric(client, "error_rate", window=5)["max"] == 0
+    assert client.get("/health").json()["status"] == "ok"
+    logs = client.get("/ops/logs", params={"since_minutes": 10, "limit": 200}).json()["logs"]
+    msgs = [r["msg"] for r in logs]
+    assert "scheduler: started job recompute_order_stats (every 1m)" in msgs
+    assert any("event loop blocked" in m and "recompute_order_stats" in m for m in msgs)
+
+
+def test_reset_clears_resource_faults(client: TestClient) -> None:
+    for fault in ("memory_leak", "cache_down", "cpu_hot_loop"):
+        client.post(f"/admin/faults/{fault}", headers=ADMIN)
+    client.post("/admin/reset", headers=ADMIN)
+    minutes_of_traffic(client, 2)
+    assert metric(client, "cpu_pct")["max"] < 30
+    assert metric(client, "db_query_ms")["max"] < 10
+    assert client.get("/health").json()["status"] == "ok"

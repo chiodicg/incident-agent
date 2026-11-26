@@ -1,5 +1,6 @@
 """Scenario model and seeding: deterministic, fault starts at onset, noise never gives it away."""
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -71,7 +72,7 @@ def test_every_scenario_alert_hides_the_answer() -> None:
         alert_text = s.alert.model_dump_json().lower()
         assert s.true_category not in alert_text
         for e in s.decisive_evidence:
-            assert e.match.lower() not in alert_text, s.name
+            assert e.match is None or e.match.lower() not in alert_text, s.name
 
 
 def test_noise_never_matches_decisive_evidence() -> None:
@@ -178,3 +179,34 @@ async def test_evidence_is_absent_without_the_fault(name: str) -> None:
             assert not scenario.is_decisive(tool, result.content), tool
     finally:
         await tools.aclose()
+
+
+def test_metric_evidence_checks_latest_or_rise() -> None:
+    def result(series: list) -> str:
+        return json.dumps({"metrics": {"cpu_pct": {"series": series}}})
+
+    latest = Evidence(tool="get_metrics", metric="cpu_pct", min_latest=90)
+    assert latest.found_in("get_metrics", result([20, None, 95]))
+    assert not latest.found_in("get_metrics", result([95, 40]))
+    assert not latest.found_in("get_metrics", result([None, None]))
+    assert not latest.found_in("get_logs", result([95]))
+    assert not latest.found_in("get_metrics", "ERROR: 400 unknown metric")
+    assert not latest.found_in("get_metrics", json.dumps({"metrics": {}}))  # not requested
+
+    rise = Evidence(tool="get_metrics", metric="cpu_pct", min_increase=100)
+    assert rise.found_in("get_metrics", result([None, 300, 350, 420]))
+    assert not rise.found_in("get_metrics", result([800, 850, 880]))  # high, but not rising
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"metric": "cpu_pct"},  # no threshold
+        {"metric": "cpu_pct", "min_latest": 1, "min_increase": 1},
+        {"match": "x", "metric": "cpu_pct", "min_latest": 1},
+        {},
+    ],
+)
+def test_evidence_needs_exactly_one_kind(kwargs: dict) -> None:
+    with pytest.raises(ValidationError):
+        Evidence(tool="get_metrics", **kwargs)
