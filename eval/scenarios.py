@@ -19,6 +19,9 @@ from service.faults import FAULTS
 from service.state import Deploy
 
 BACKFILL_MINUTES = 30  # simulated history before the alert fires
+# Checkout is ~10% of traffic (under 1 call a minute), so upstream faults need a longer onset
+# to leave enough upstream calls in the default 15-minute metric window.
+UPSTREAM_ONSET = 12
 
 
 class _Frozen(BaseModel):
@@ -272,6 +275,82 @@ SCENARIOS: dict[str, Scenario] = {
             decisive_evidence=(
                 Evidence(tool="get_metrics", metric="cpu_pct", min_latest=90),
                 Evidence(tool="get_logs", match="busy in job recompute_order_stats"),
+            ),
+            cheapest_path=("get_metrics",),
+        ),
+        Scenario(
+            name="upstream_latency",
+            faults=("payments_slow",),
+            onset_minutes=UPSTREAM_ONSET,
+            alert=AlertSpec(
+                name="HighLatencyP95",
+                severity="warning",
+                summary="p95 latency above 2s on /checkout for 5 minutes",
+                labels={"service": "orders", "route": "/checkout"},
+            ),
+            true_category="upstream_latency",
+            reference_explanation=(
+                "The payment provider got slow: upstream_latency_ms goes from ~90 ms to 1.7-3.5 "
+                "s, so POST /checkout takes seconds, and calls over the client's 3 s timeout "
+                "fail with 503 (payments: upstream timed out). Only /checkout is affected; the "
+                "DB, cache and host are healthy, and there is no recent deploy. Fix: this is "
+                "the provider's problem: check their status page or contact them, and protect "
+                "the service meanwhile (shorter timeout, circuit breaker, queue charges for "
+                "retry). A rollback would not help."
+            ),
+            decisive_evidence=(
+                Evidence(tool="get_metrics", metric="upstream_latency_ms", min_latest=1000),
+                Evidence(tool="get_logs", match="payments: slow upstream call"),
+                Evidence(tool="get_logs", match="payments: upstream timed out"),
+            ),
+            cheapest_path=("get_metrics",),
+        ),
+        Scenario(
+            name="expired_credential",
+            faults=("payments_key_expired",),
+            onset_minutes=UPSTREAM_ONSET,
+            alert=AlertSpec(
+                name="HighErrorRate",
+                severity="critical",
+                summary="5xx error rate above 5% on /checkout for 5 minutes",
+                labels={"service": "orders", "route": "/checkout"},
+            ),
+            true_category="expired_credential",
+            reference_explanation=(
+                "The payment provider API key expired: every charge gets HTTP 401 "
+                "(Unauthorized: API key expired), so every POST /checkout fails with 503 and "
+                "upstream_status_counts shows only 401 since the onset. Other routes, the DB, "
+                "cache and host are fine; no recent deploy. Fix: rotate or renew the API key "
+                "and update the secret; a rollback or retries would not help."
+            ),
+            decisive_evidence=(
+                Evidence(tool="get_logs", match="upstream returned HTTP 401"),
+                Evidence(tool="check_health", match="(latest: HTTP 401)"),
+            ),
+            cheapest_path=("get_logs",),
+        ),
+        Scenario(
+            name="upstream_rate_limit",
+            faults=("payments_rate_limited",),
+            onset_minutes=UPSTREAM_ONSET,
+            alert=AlertSpec(
+                name="HighErrorRate",
+                severity="warning",
+                summary="5xx error rate above 5% on /checkout, firing and resolving repeatedly",
+                labels={"service": "orders", "route": "/checkout"},
+            ),
+            true_category="upstream_rate_limit",
+            reference_explanation=(
+                "The payment provider is rate limiting us: about half of the charges get HTTP "
+                "429 (Too Many Requests, retry after 30s), the rest succeed, so /checkout fails "
+                "intermittently and the alert flaps. upstream_status_counts shows a mix of 200 "
+                "and 429. Upstream latency is normal, other routes and dependencies are fine, "
+                "no recent deploy. Fix: honour Retry-After with backoff, reduce or batch calls, "
+                "and ask the provider for a higher quota; a rollback would not help."
+            ),
+            decisive_evidence=(
+                Evidence(tool="get_metrics", match='"429":'),
+                Evidence(tool="get_logs", match="upstream returned HTTP 429"),
             ),
             cheapest_path=("get_metrics",),
         ),

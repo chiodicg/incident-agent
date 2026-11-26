@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import random
 import sqlite3
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -145,28 +146,73 @@ class Cache:
         return ComponentHealth("ok")
 
 
-class PaymentUpstream:
-    """Third-party payment provider."""
+UPSTREAM_TIMEOUT_MS = 3000.0  # the payments client gives up after this long
+SLOW_UPSTREAM_MS = 1000.0  # calls slower than this are logged as slow
+UPSTREAM_REASONS = {
+    401: "Unauthorized: API key expired",
+    429: "Too Many Requests (retry after 30s)",
+    503: "Service Unavailable",
+}
+RECENT_CALLS = 10  # health reports failures among the last N calls
 
-    def __init__(self, rng: random.Random, metrics: MetricStore) -> None:
+
+class PaymentUpstream:
+    """Third-party payment provider. Fault knobs: extra latency (with client timeouts), a
+    forced status for every call, or a share of calls throttled with 429."""
+
+    def __init__(self, rng: random.Random, metrics: MetricStore, logs: LogStore) -> None:
         self._rng = rng
         self._metrics = metrics
+        self._logs = logs
         self.base_latency_ms = 80.0
-        self.extra_latency_ms = 0.0
-        self.forced_status: int | None = None  # e.g. 401, 429, 503
+        self._recent: deque[str | None] = deque(maxlen=RECENT_CALLS)  # None = success
+        # Fault knobs
+        self.slow_ms: tuple[float, float] | None = None  # extra latency range
+        self.forced_status: int | None = None  # e.g. 401 for every call
+        self.rate_limited_share = 0.0  # share of calls answered with 429
 
     def charge(self, order_id: int, amount: float) -> str:
-        add_latency(self.base_latency_ms + self.extra_latency_ms + self._rng.uniform(0, 20))
+        # Randomness beyond the base jitter is drawn only while a fault is active, so other
+        # scenarios' telemetry is unchanged.
+        latency = self.base_latency_ms + self._rng.uniform(0, 20)
+        if self.slow_ms:
+            latency += self._rng.uniform(*self.slow_ms)
+        if latency > UPSTREAM_TIMEOUT_MS:
+            self._finish(UPSTREAM_TIMEOUT_MS, "timeout")
+            raise DependencyError(
+                "payments", f"upstream timed out after {UPSTREAM_TIMEOUT_MS:.0f}ms"
+            )
         status = self.forced_status or 200
-        self._metrics.observe_upstream(status)
+        if status == 200 and self.rate_limited_share:
+            status = 429 if self._rng.random() < self.rate_limited_share else 200
+        self._finish(latency, status)
+        if latency > SLOW_UPSTREAM_MS:
+            self._logs.emit(
+                "WARNING",
+                f"payments: slow upstream call: POST /v1/charges took {latency:.0f}ms",
+                component="payments",
+            )
         if status != 200:
-            raise DependencyError("payments", f"upstream returned HTTP {status}")
+            reason = UPSTREAM_REASONS.get(status, "")
+            raise DependencyError("payments", f"upstream returned HTTP {status} {reason}".strip())
         return f"ch_{order_id:06d}"
 
+    def _finish(self, latency: float, status: int | str) -> None:
+        add_latency(latency)
+        self._metrics.observe("upstream_latency_ms", latency)
+        self._metrics.observe_upstream(status)
+        self._recent.append(None if status == 200 else str(status))
+
     def health(self) -> ComponentHealth:
-        if self.forced_status:
-            return ComponentHealth("degraded", f"last status {self.forced_status}")
-        return ComponentHealth("ok")
+        failures = [f for f in self._recent if f is not None]
+        if not failures:
+            return ComponentHealth("ok")
+        last = self._recent[-1] or failures[-1]
+        latest = "timed out" if last == "timeout" else f"HTTP {last}"
+        return ComponentHealth(
+            "degraded",
+            f"{len(failures)} of the last {len(self._recent)} calls failed (latest: {latest})",
+        )
 
 
 GC_PRESSURE = 0.75  # share of the memory limit above which full GCs start (memory_leak)

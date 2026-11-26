@@ -198,3 +198,76 @@ def test_reset_clears_resource_faults(client: TestClient) -> None:
     assert metric(client, "cpu_pct")["max"] < 30
     assert metric(client, "db_query_ms")["max"] < 10
     assert client.get("/health").json()["status"] == "ok"
+
+
+def checkout_minutes(client: TestClient, minutes: int, per_minute: int = 4) -> None:
+    client.post("/orders", json={"item": "a", "amount": 5})
+    for _ in range(minutes):
+        for _ in range(per_minute):
+            client.post("/checkout", json={"order_id": 1})
+            client.get("/orders")
+        client.post("/admin/clock/advance", json={"seconds": 60}, headers=ADMIN)
+
+
+def upstream_counts(client: TestClient, window: int = 5) -> dict[str, int]:
+    return metric(client, "upstream_status_counts", window)["totals"]
+
+
+def test_upstream_baseline_is_fast_and_ok(client: TestClient) -> None:
+    checkout_minutes(client, 3)
+    assert upstream_counts(client) == {"200": 12}
+    assert metric(client, "upstream_latency_ms")["max"] < 150
+    assert client.get("/health").json()["components"]["payments_upstream"]["status"] == "ok"
+
+
+def test_upstream_latency_slow_calls_and_timeouts(client: TestClient) -> None:
+    client.post("/admin/faults/payments_slow", headers=ADMIN)
+    checkout_minutes(client, 5)
+
+    counts = upstream_counts(client)
+    assert counts.get("timeout", 0) >= 1 and counts["200"] > counts["timeout"]
+    latency = metric(client, "upstream_latency_ms")
+    assert latency["min"] > 1000 and latency["max"] <= 3000  # capped by the client timeout
+    assert metric(client, "p95_latency_ms")["latest"] > 2000
+
+    logs = client.get("/ops/logs", params={"limit": 200}).json()["logs"]
+    msgs = [r["msg"] for r in logs]
+    assert any(m.startswith("payments: slow upstream call") for m in msgs)
+    assert "dependency failure: payments: upstream timed out after 3000ms" in msgs
+    assert client.get("/orders").status_code == 200  # other routes unaffected
+
+
+def test_upstream_expired_credential_every_call_401(client: TestClient) -> None:
+    client.post("/admin/faults/payments_key_expired", headers=ADMIN)
+    checkout_minutes(client, 3)
+
+    assert upstream_counts(client) == {"401": 12}
+    assert metric(client, "upstream_latency_ms")["max"] < 150  # fast rejections
+    assert client.post("/checkout", json={"order_id": 1}).status_code == 503
+    errors = client.get("/ops/logs", params={"level": "ERROR"}).json()["logs"]
+    assert errors[0]["msg"].endswith("HTTP 401 Unauthorized: API key expired")
+    upstream = client.get("/health").json()["components"]["payments_upstream"]
+    assert upstream == {
+        "status": "degraded",
+        "detail": "10 of the last 10 calls failed (latest: HTTP 401)",
+    }
+
+
+def test_upstream_rate_limit_mixes_200_and_429(client: TestClient) -> None:
+    client.post("/admin/faults/payments_rate_limited", headers=ADMIN)
+    checkout_minutes(client, 5)
+
+    counts = upstream_counts(client)
+    assert set(counts) == {"200", "429"} and min(counts.values()) >= 5  # intermittent
+    assert metric(client, "upstream_latency_ms")["max"] < 150
+    errors = client.get("/ops/logs", params={"level": "ERROR"}).json()["logs"]
+    assert all("HTTP 429 Too Many Requests" in r["msg"] for r in errors)
+
+
+def test_reset_clears_upstream_faults(client: TestClient) -> None:
+    for fault in ("payments_slow", "payments_key_expired", "payments_rate_limited"):
+        client.post(f"/admin/faults/{fault}", headers=ADMIN)
+    client.post("/admin/reset", headers=ADMIN)
+    checkout_minutes(client, 2)
+    assert upstream_counts(client) == {"200": 8}
+    assert client.get("/health").json()["status"] == "ok"

@@ -32,6 +32,7 @@ MetricName = Literal[
     "db_pool_wait_ms",
     "db_query_ms",
     "cache_hit_rate",
+    "upstream_latency_ms",
 ]
 
 

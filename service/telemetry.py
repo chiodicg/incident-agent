@@ -137,6 +137,7 @@ GAUGES: dict[str, str] = {
     "db_pool_wait_ms": "ms",
     "db_query_ms": "ms",
     "cache_hit_rate": "ratio",
+    "upstream_latency_ms": "ms",
 }
 DERIVED: dict[str, str] = {
     "p95_latency_ms": "ms",
@@ -171,7 +172,7 @@ class MetricStore:
         self._since = clock.now()  # collection start: earlier buckets have no data, not zeros
         self._gauges: dict[str, list[tuple[datetime, float]]] = {name: [] for name in GAUGES}
         self._requests: list[RequestSample] = []
-        self._upstream: list[tuple[datetime, int]] = []
+        self._upstream: list[tuple[datetime, int | str]] = []
 
     def observe(self, name: str, value: float, *, ts: datetime | None = None) -> None:
         if name not in GAUGES:
@@ -191,7 +192,7 @@ class MetricStore:
             RequestSample(ts or self._clock.now(), route, method, status, latency_ms)
         )
 
-    def observe_upstream(self, status: int, *, ts: datetime | None = None) -> None:
+    def observe_upstream(self, status: int | str, *, ts: datetime | None = None) -> None:
         self._upstream.append((ts or self._clock.now(), status))
 
     def summary(self, names: list[str] | None = None, window_minutes: float = 15) -> dict[str, Any]:

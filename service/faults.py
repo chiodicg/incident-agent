@@ -31,6 +31,8 @@ ORDER_LOOKUP_BUG = "order_lookup_keyerror"
 LEAK_MB_PER_REQUEST = 2.4  # ~250 requests in the backfill: 310 MB -> ~900 MB of 1024
 CACHE_DOWN_DB_EXTRA_MS = 1000.0  # every lookup now hits the DB, which slows under the load
 HOT_JOB = "recompute_order_stats"
+UPSTREAM_SLOW_MS = (1600.0, 3400.0)  # extra latency; roughly 1 call in 4 exceeds the timeout
+RATE_LIMITED_SHARE = 0.5
 
 
 def _order_lookup_bug(state: ServiceState) -> None:
@@ -50,6 +52,18 @@ def _cpu_hot_loop(state: ServiceState) -> None:
     state.host.cpu_pct = 96.0
     state.host.hot_job = HOT_JOB
     state.logs.emit("INFO", f"scheduler: started job {HOT_JOB} (every 1m)", component="app")
+
+
+def _payments_slow(state: ServiceState) -> None:
+    state.payments.slow_ms = UPSTREAM_SLOW_MS
+
+
+def _payments_key_expired(state: ServiceState) -> None:
+    state.payments.forced_status = 401
+
+
+def _payments_rate_limited(state: ServiceState) -> None:
+    state.payments.rate_limited_share = RATE_LIMITED_SHARE
 
 
 FAULTS: dict[str, Fault] = {
@@ -80,6 +94,21 @@ FAULTS: dict[str, Fault] = {
             "cpu_hot_loop",
             "A runaway background job pins CPU at ~96% and blocks the event loop; no errors.",
             _cpu_hot_loop,
+        ),
+        Fault(
+            "payments_slow",
+            "Payment provider answers in 1.7-3.5 s; calls over 3 s time out (503).",
+            _payments_slow,
+        ),
+        Fault(
+            "payments_key_expired",
+            "The payment provider API key expired: every charge gets 401 (checkout 503s).",
+            _payments_key_expired,
+        ),
+        Fault(
+            "payments_rate_limited",
+            "The payment provider throttles about half of our charges with 429.",
+            _payments_rate_limited,
         ),
     ]
 }
