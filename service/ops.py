@@ -39,6 +39,10 @@ def read_logs(
     since_minutes: Annotated[float, Query(gt=0, le=24 * 60)] = 15,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict[str, Any]:
+    if state.logs_unavailable:  # broken telemetry: the log backend times out
+        raise HTTPException(
+            status_code=503, detail="log backend unavailable: query timed out after 10s"
+        )
     records = state.logs.query(level=level, route=route, since_minutes=since_minutes, limit=limit)
     return {"count": len(records), "logs": [r.to_dict() for r in records]}
 

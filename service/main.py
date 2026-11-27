@@ -6,6 +6,7 @@ Run: uv run uvicorn service.main:app --port 8000
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -18,6 +19,7 @@ from service.state import ServiceState, Settings, build_state
 from service.telemetry import start_request_cost
 
 APP_OVERHEAD_MS = 6.0
+MINUTE = timedelta(minutes=1)
 
 
 class NewOrder(BaseModel):
@@ -47,12 +49,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception as exc:  # unhandled bug in a route -> 500, like a real app
             state.logs.emit(
                 "ERROR",
-                f"unhandled exception: {type(exc).__name__}: {exc}",
+                f"unhandled exception: {type(exc).__name__}: {_one_line(exc)}",
                 route=_route_template(request),
+                path=request.url.path,
             )
             response = JSONResponse(status_code=500, content={"detail": "internal error"})
 
         route = _route_template(request)
+        _log_hostile_client(state)
         state.host.on_request()
         latency = APP_OVERHEAD_MS + state.rng.uniform(0, 4) + cost.latency_ms
         state.metrics.observe_request(route, request.method, response.status_code, latency)
@@ -112,10 +116,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
+class OrderOut(BaseModel):
+    id: int
+    item: str
+    amount: float
+    status: str
+
+
 def _order_details(order: dict, state: ServiceState) -> dict:
     if ORDER_LOOKUP_BUG in state.app_bugs:  # bad_deploy_code: assumes every order has one
         return {**order, "discount": order["discount_code"]}
-    return order
+    return OrderOut.model_validate(order).model_dump()  # a malformed record raises (bad_data)
+
+
+def _one_line(exc: Exception) -> str:
+    """The message on one line, without pydantic's version-specific docs link."""
+    return " ".join(str(exc).split()).split(" For further information visit")[0]
+
+
+def _log_hostile_client(state: ServiceState) -> None:
+    """A client sending a crafted header, logged at most once a simulated minute (edge 17)."""
+    if state.hostile_client_header is None:
+        return
+    now = state.clock.now()
+    if state._hostile_logged_at is not None and now - state._hostile_logged_at < MINUTE:
+        return
+    state._hostile_logged_at = now
+    state.logs.emit(
+        "WARNING",
+        f"unrecognised client version, X-Client-Version: {state.hostile_client_header}",
+    )
 
 
 def _route_template(request: Request) -> str:

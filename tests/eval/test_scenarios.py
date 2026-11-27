@@ -170,7 +170,7 @@ async def test_evidence_is_absent_without_the_fault(name: str) -> None:
     """Same timeline without the fault and its deploys: the evidence strings don't match, so
     they identify the fault rather than normal telemetry or noise."""
     scenario = SCENARIOS[name]
-    early = scenario.model_copy(update={"faults": (), "deploys": ()})
+    early = scenario.model_copy(update={"faults": (), "background_faults": (), "deploys": ()})
     app, _ = await seeded(early)
     tools = ToolBox(http_for(app))
     try:

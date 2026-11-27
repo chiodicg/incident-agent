@@ -32,6 +32,10 @@ class ComponentHealth:
     detail: str = ""
 
 
+LOCK_LOG_AFTER_MS = 1000.0
+LOCK_HOLDER_PID = 4121
+
+
 class Database:
     def __init__(
         self, rng: random.Random, metrics: MetricStore, logs: LogStore, path: str = ":memory:"
@@ -51,11 +55,22 @@ class Database:
         self.extra_latency_ms = 0.0
         self.base_latency_ms = 4.0
         self.pool_size = 10
+        self.lock_wait_ms: tuple[float, float] | None = None  # queries wait on a lock
 
     def _call(self) -> None:
         if self.down:
             raise DependencyError("db", "connection refused (orders-db:5432)")
         latency = self.base_latency_ms + self.extra_latency_ms + self._rng.uniform(0, 3)
+        if self.lock_wait_ms:  # only drawn while the fault is active
+            waited = self._rng.uniform(*self.lock_wait_ms)
+            latency += waited
+            if waited >= LOCK_LOG_AFTER_MS:  # like Postgres log_lock_waits
+                self._logs.emit(
+                    "WARNING",
+                    f"db: query waited {waited:.0f}ms for a lock on relation orders "
+                    f"(blocked by pid {LOCK_HOLDER_PID}: idle in transaction)",
+                    component="db",
+                )
         add_latency(latency)
         self._metrics.observe("db_query_ms", latency)
         self._checkout_connection()
@@ -103,7 +118,13 @@ class Database:
         self._conn.execute("UPDATE orders SET status = 'paid' WHERE id = ?", (order_id,))
         self._conn.commit()
 
+    def corrupt_amount(self, order_id: int, raw: str) -> None:
+        """Write a malformed amount, as a bad import would (bad_data)."""
+        self._conn.execute("UPDATE orders SET amount = ? WHERE id = ?", (raw, order_id))
+        self._conn.commit()
+
     def health(self) -> ComponentHealth:
+        """A shallow ping: it doesn't see lock contention (edge case 13)."""
         if self.down:
             return ComponentHealth("down", "connection refused (orders-db:5432)")
         return ComponentHealth("ok", f"pool_size={self.pool_size}")
@@ -140,7 +161,13 @@ class Cache:
     def invalidate(self, key: str) -> None:
         self._data.pop(key, None)
 
+    def corrupt_amount(self, order_id: int, raw: str) -> None:
+        """Write a malformed amount, as a bad import would (bad_data)."""
+        self._conn.execute("UPDATE orders SET amount = ? WHERE id = ?", (raw, order_id))
+        self._conn.commit()
+
     def health(self) -> ComponentHealth:
+        """A shallow ping: it doesn't see lock contention (edge case 13)."""
         if self.down:
             return ComponentHealth("down", "connection refused (cache:6379)")
         return ComponentHealth("ok")

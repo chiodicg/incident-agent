@@ -87,6 +87,9 @@ class ServiceState:
     host: Host
     active_faults: set[str] = field(default_factory=set)
     app_bugs: set[str] = field(default_factory=set)  # code paths broken by a bad deploy
+    logs_unavailable: bool = False  # /ops/logs fails (broken telemetry)
+    hostile_client_header: str | None = None  # a client sends this X-Client-Version value
+    _hostile_logged_at: datetime | None = None
 
 
 def build_state(settings: Settings) -> ServiceState:

@@ -7,6 +7,7 @@ Timeline (simulated clock, starting at the service's start time):
     reset(seed) ── 30 min of traffic + noise ─────────────────── live burst ── alert fires
                               ▲ deploys at their minute
                               ▲ faults triggered `onset_minutes` before the alert
+              ▲ background faults (if any) from the start
 
 Everything goes through the service's HTTP API (admin endpoints for setup, normal routes for
 traffic), so the symptoms emerge from real request handling, and the same code seeds an
@@ -72,6 +73,8 @@ async def seed(
     rng = random.Random(seed)  # traffic and noise; the service has its own RNG, reseeded below
     admin = _Admin(http, admin_token)
     await admin.post("/admin/reset", {"seed": seed})
+    for fault in scenario.background_faults:
+        await admin.post(f"/admin/faults/{fault}")
 
     for minute in range(BACKFILL_MINUTES):
         minutes_before_alert = BACKFILL_MINUTES - minute
