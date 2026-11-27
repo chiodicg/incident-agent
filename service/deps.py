@@ -233,6 +233,7 @@ class Host:
         # Fault knobs
         self.leak_mb_per_request = 0.0
         self.hot_job: str | None = None  # a runaway background job pinning the CPU
+        self.stalled_requests = 0  # the next N requests stall once (a one-off blip)
 
     def on_request(self) -> None:
         """Per-request effects of host faults. Uses no randomness unless a fault is active,
@@ -250,6 +251,9 @@ class Host:
                     f"of {self.memory_limit_mb:.0f}MB",
                     component="app",
                 )
+        if self.stalled_requests:
+            self.stalled_requests -= 1
+            add_latency(self._rng.uniform(1200, 1600))
         if self.hot_job and self._rng.random() < SIDE_EFFECT_PROBABILITY:
             blocked = self._rng.uniform(200, 600)
             add_latency(blocked)

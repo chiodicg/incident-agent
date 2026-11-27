@@ -66,6 +66,14 @@ def _payments_rate_limited(state: ServiceState) -> None:
     state.payments.rate_limited_share = RATE_LIMITED_SHARE
 
 
+def _disk_full(state: ServiceState) -> None:
+    state.host.disk_used_pct = 100.0
+
+
+def _one_slow_request(state: ServiceState) -> None:
+    state.host.stalled_requests = 1
+
+
 FAULTS: dict[str, Fault] = {
     f.name: f
     for f in [
@@ -109,6 +117,16 @@ FAULTS: dict[str, Fault] = {
             "payments_rate_limited",
             "The payment provider throttles about half of our charges with 429.",
             _payments_rate_limited,
+        ),
+        Fault(
+            "disk_full",
+            "The app volume is 100% used: audit-log writes fail, so POST routes 503.",
+            _disk_full,
+        ),
+        Fault(
+            "one_slow_request",
+            "The next request stalls for 1.2-1.6 s once; nothing else is wrong (false alarm).",
+            _one_slow_request,
         ),
     ]
 }

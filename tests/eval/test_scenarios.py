@@ -210,3 +210,17 @@ def test_metric_evidence_checks_latest_or_rise() -> None:
 def test_evidence_needs_exactly_one_kind(kwargs: dict) -> None:
     with pytest.raises(ValidationError):
         Evidence(tool="get_metrics", **kwargs)
+
+
+def test_metric_evidence_spike_that_has_passed() -> None:
+    def result(series: list) -> str:
+        return json.dumps({"metrics": {"p95_latency_ms": {"series": series}}})
+
+    spike = Evidence(tool="get_metrics", metric="p95_latency_ms", peak_above=1000, latest_below=500)
+    assert spike.found_in("get_metrics", result([100, 1500, 110, None]))
+    assert not spike.found_in("get_metrics", result([100, 1500]))  # still high
+    assert not spike.found_in("get_metrics", result([100, 120]))  # no spike
+    with pytest.raises(ValidationError):
+        Evidence(tool="get_metrics", metric="p95_latency_ms", peak_above=1000)
+    with pytest.raises(ValidationError):
+        Evidence(tool="get_metrics", metric="x", min_latest=1, peak_above=2, latest_below=1)

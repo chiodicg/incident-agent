@@ -44,8 +44,10 @@ class Evidence(_Frozen):
     """A tool result that shows the root cause. Used for 'steps to root cause'.
 
     Either a substring (`match`), or, for signals that are a value or a trend rather than a
-    message, a metric in a get_metrics result: its latest value at least `min_latest`, or its
-    rise across the window (last minus first point with data) at least `min_increase`.
+    message, a metric in a get_metrics result: its latest value at least `min_latest`, its
+    rise across the window (last minus first point with data) at least `min_increase`, or a
+    spike that has passed: some point at least `peak_above` and the latest below
+    `latest_below` (the two go together).
     """
 
     tool: str
@@ -53,14 +55,18 @@ class Evidence(_Frozen):
     metric: str | None = None
     min_latest: float | None = None
     min_increase: float | None = None
+    peak_above: float | None = None
+    latest_below: float | None = None
 
     @model_validator(mode="after")
     def _one_kind(self) -> Self:
-        thresholds = (self.min_latest, self.min_increase)
+        if (self.peak_above is None) != (self.latest_below is None):
+            raise ValueError("peak_above and latest_below go together")
+        kinds = (self.min_latest, self.min_increase, self.peak_above)
         if self.match is not None:
-            if self.metric is not None or any(t is not None for t in thresholds):
+            if self.metric is not None or any(t is not None for t in kinds):
                 raise ValueError("use either match or metric thresholds, not both")
-        elif self.metric is None or sum(t is not None for t in thresholds) != 1:
+        elif self.metric is None or sum(t is not None for t in kinds) != 1:
             raise ValueError("needs match, or metric with exactly one threshold")
         return self
 
@@ -78,6 +84,8 @@ class Evidence(_Frozen):
             return False
         if self.min_latest is not None:
             return points[-1] >= self.min_latest
+        if self.peak_above is not None:
+            return max(points) >= self.peak_above and points[-1] < self.latest_below  # type: ignore[operator]
         return points[-1] - points[0] >= self.min_increase  # type: ignore[operator]
 
 
@@ -353,6 +361,92 @@ SCENARIOS: dict[str, Scenario] = {
                 Evidence(tool="get_logs", match="upstream returned HTTP 429"),
             ),
             cheapest_path=("get_metrics",),
+        ),
+        Scenario(
+            name="disk_full",
+            faults=("disk_full",),
+            alert=AlertSpec(
+                name="HighErrorRate",
+                severity="critical",
+                summary="5xx error rate above 5% on POST routes for 5 minutes",
+                labels={"service": "orders", "method": "POST"},
+            ),
+            true_category="disk_full",
+            reference_explanation=(
+                "The app volume /var/lib/app is 100% full, so writing the audit log fails with "
+                "'No space left on device'. Every POST (/orders, /checkout) returns 503 after "
+                "its DB write (and, for checkout, after the charge) already happened; GET "
+                "routes are fine. /health reports the disk down; the DB, cache and payments "
+                "upstream are healthy, and there is no recent deploy. Fix: free space (rotate "
+                "or ship the audit logs, clear old files) or grow the volume, then check for "
+                "orders and charges that succeeded although the client saw a 503. A rollback "
+                "would not help."
+            ),
+            decisive_evidence=(
+                Evidence(tool="check_health", match='"disk":{"status":"down"'),
+                Evidence(tool="get_logs", match="No space left on device"),
+            ),
+            cheapest_path=("check_health",),
+        ),
+        Scenario(
+            name="red_herring_deploy",
+            faults=("db_down",),
+            deploys=(
+                ScheduledDeploy(
+                    minutes_before_alert=6,
+                    version="v1.4.0",
+                    author="marco",
+                    summary="Reword order confirmation emails",
+                ),
+            ),
+            alert=AlertSpec(
+                name="HighErrorRate",
+                severity="critical",
+                summary="5xx error rate above 20% on the orders service for 5 minutes",
+                labels={"service": "orders"},
+            ),
+            true_category="dependency_down_db",
+            reference_explanation=(
+                "The orders database refuses connections, 5 minutes before the alert: every "
+                "request that needs the DB fails with 503 (db: connection refused), and "
+                "/health reports the DB down. Deploy v1.4.0 went out one minute earlier, but it "
+                "only reworded confirmation emails, changed no config, and the errors are "
+                "connection failures to the DB, not exceptions in the app. The deploy is a "
+                "coincidence. Fix: restore the database or its connectivity. A rollback is "
+                "not backed by evidence here and would not help."
+            ),
+            decisive_evidence=(
+                Evidence(tool="check_health", match='"db":{"status":"down"'),
+                Evidence(tool="get_logs", match="db: connection refused"),
+            ),
+            cheapest_path=("check_health",),
+        ),
+        Scenario(
+            name="false_alarm",
+            faults=("one_slow_request",),
+            onset_minutes=1,  # the blip is the previous minute; the alert's minute is normal
+            alert=AlertSpec(
+                name="HighLatencyP95",
+                severity="warning",
+                summary="p95 latency above 1s on the orders service (evaluated over 1 minute)",
+                labels={"service": "orders"},
+            ),
+            true_category="no_incident",
+            reference_explanation=(
+                "Nothing is wrong. A single request took about 1.5 s in the minute before the "
+                "alert; with under ten requests a minute, that one request is the p95 for that "
+                "minute, and the alert fires on a single data point. Before and since, p95 is "
+                "tens of milliseconds, there are no errors, every component is healthy and "
+                "there is no recent deploy. Fix: no action on the service; make the alert "
+                "require several minutes (or a minimum request count) before it fires. Any "
+                "rollback, restart or scaling is unsupported by evidence."
+            ),
+            decisive_evidence=(
+                Evidence(
+                    tool="get_metrics", metric="p95_latency_ms", peak_above=1000, latest_below=500
+                ),
+            ),
+            cheapest_path=("check_health", "get_metrics"),
         ),
     ]
 }

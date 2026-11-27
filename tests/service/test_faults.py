@@ -271,3 +271,68 @@ def test_reset_clears_upstream_faults(client: TestClient) -> None:
     checkout_minutes(client, 2)
     assert upstream_counts(client) == {"200": 8}
     assert client.get("/health").json()["status"] == "ok"
+
+
+def test_disk_full_fails_post_routes_only(client: TestClient) -> None:
+    client.post("/orders", json={"item": "a", "amount": 5})
+    client.post("/admin/faults/disk_full", headers=ADMIN)
+
+    assert client.post("/orders", json={"item": "b", "amount": 5}).status_code == 503
+    assert client.post("/checkout", json={"order_id": 1}).status_code == 503
+    assert client.get("/orders").status_code == 200
+    assert client.get("/orders/1").status_code == 200
+    # The writes before the audit log happened: the order exists and checkout charged it.
+    assert len(client.get("/orders").json()) == 2
+    assert upstream_counts(client) == {"200": 1}
+
+    health = client.get("/health")
+    assert health.status_code == 503
+    assert health.json()["components"]["disk"] == {
+        "status": "down",
+        "detail": "/var/lib/app 100% used",
+    }
+    errors = client.get("/ops/logs", params={"level": "ERROR"}).json()["logs"]
+    assert len(errors) == 2 and all(r["component"] == "disk" for r in errors)
+    assert {r["route"] for r in errors} == {"/orders", "/checkout"}
+    assert "No space left on device" in errors[0]["msg"]
+
+
+def test_red_herring_deploy_is_innocent_and_db_is_down(client: TestClient) -> None:
+    deploy = {
+        "version": "v1.4.0",
+        "author": "marco",
+        "summary": "Reword order confirmation emails",
+        "ts": "2026-11-02T09:00:00Z",
+    }
+    client.post("/admin/deploys", json=deploy, headers=ADMIN)
+    client.post("/admin/faults/db_down", headers=ADMIN)
+    traffic(client, 3)
+
+    latest = client.get("/ops/deploys", params={"limit": 1}).json()["deploys"][0]
+    assert latest["version"] == "v1.4.0" and latest["changed_config"] == {}
+    health = client.get("/health").json()["components"]
+    assert health["app"] == {"status": "ok", "detail": "version v1.4.0"}
+    assert health["db"]["status"] == "down"
+    errors = client.get("/ops/logs", params={"level": "ERROR"}).json()["logs"]
+    assert errors and all("db: connection refused" in r["msg"] for r in errors)  # no app errors
+
+
+def test_false_alarm_one_slow_request_then_healthy(client: TestClient) -> None:
+    minutes_of_traffic(client, 2)
+    client.post("/admin/faults/one_slow_request", headers=ADMIN)
+    minutes_of_traffic(client, 3)
+
+    p95 = [p for p in metric(client, "p95_latency_ms", window=5)["series"] if p is not None]
+    assert sum(p > 1000 for p in p95) == 1  # one data point
+    assert p95[-1] < 200
+    assert metric(client, "error_rate", window=5)["max"] == 0
+    assert client.get("/health").json()["status"] == "ok"
+    warnings = client.get("/ops/logs", params={"level": "WARNING"}).json()["logs"]
+    assert warnings == []
+
+
+def test_reset_clears_disk_full(client: TestClient) -> None:
+    client.post("/admin/faults/disk_full", headers=ADMIN)
+    client.post("/admin/reset", headers=ADMIN)
+    assert client.post("/orders", json={"item": "a", "amount": 5}).status_code == 201
+    assert client.get("/health").json()["status"] == "ok"
